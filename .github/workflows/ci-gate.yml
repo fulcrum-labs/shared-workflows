@@ -1540,7 +1540,10 @@ jobs:
     # break-glass: swap runs-on back to ubuntu-24.04 if self-hosted fleet unavailable
     needs: [route]
     runs-on: ${{ fromJSON(needs.route.outputs.scan-runner || (inputs.scan-runs-on != '' && inputs.scan-runs-on || inputs.runs-on)) }}
-    timeout-minutes: 5
+    # 15, not 5 (2026-11-30): the checkout below fetches every branch and tag. fathom (about 0.5 GB packed) on the Atlas runners,
+    # with three full fetches sharing about 12 MB/s, was killed at 301 s inside "Fetching the repository" (fathom runs 237591,
+    # 237603, 237688, 237748); its last pass took 133 s. The scan itself is unchanged.
+    timeout-minutes: 15
     env:
       # Forgejo can expose a reusable push as workflow_call. Narrow only when the
       # push payload identifies the checkout and carries no PR or merge group.
