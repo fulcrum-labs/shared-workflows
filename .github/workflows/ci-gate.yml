@@ -1537,6 +1537,10 @@ jobs:
     needs: [route]
     runs-on: ${{ fromJSON(needs.route.outputs.scan-runner || (inputs.scan-runs-on != '' && inputs.scan-runs-on || inputs.runs-on)) }}
     timeout-minutes: 5
+    env:
+      # Forgejo can expose a reusable push as workflow_call. Narrow only when the
+      # push payload identifies the checkout and carries no PR or merge group.
+      PUSH_HISTORY_ONLY: ${{ (github.event_name == 'push' || github.event_name == 'workflow_call') && !github.event.pull_request && !github.event.merge_group && github.event.after != '' && github.event.after == github.sha }}
     steps:
       # gitleaks and grype are a Draft's light checks: they run on every Draft push (on the light lane, see
       # route) and report a real verdict, so a leaked secret or a vulnerable dependency shows before Ready.
@@ -1547,7 +1551,9 @@ jobs:
       - uses: actions/checkout@v5
         if: ${{ steps.prior-verdict.outputs.reuse != 'true' }}
         with:
-          fetch-depth: 0
+          # A positive depth requests the target ref alone. Git treats this maximum
+          # depth as infinite. The scan below independently checks complete ancestry.
+          fetch-depth: ${{ env.PUSH_HISTORY_ONLY == 'true' && '2147483647' || '0' }}
           persist-credentials: false
 
       - name: Install gitleaks
@@ -1576,7 +1582,7 @@ jobs:
         # without reproducing the scan locally; secrets stay redacted.
         #
         # What is scanned depends on the event. gitleaks' default is `git log --all`, and the checkout above
-        # fetched every branch, so one leaked-looking literal on ANY branch used to fail gitleaks on EVERY pull
+        # historically fetched every branch, so one leaked-looking literal on ANY branch used to fail gitleaks on EVERY pull
         # request (and anyone who can push a branch could block them all). A pull request now scans only its own
         # commits; a merge-queue group only its own; a push the history of the pushed commit, which is the
         # full-history scan of main; a schedule or manual run still scans every branch. The event data reaches
@@ -1665,6 +1671,16 @@ jobs:
                   range="" scope="every branch"
                 fi ;;
             esac
+          fi
+          if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+            echo "::error::gitleaks needs complete commit ancestry" >&2
+            exit 1
+          fi
+          if [ "${PUSH_HISTORY_ONLY:-false}" = true ]; then
+            if [ -z "$range" ] || [ "$range" != "$PUSHED_SHA" ] || [ "$(git rev-parse HEAD)" != "$PUSHED_SHA" ]; then
+              echo "::error::single-ref checkout does not cover the requested gitleaks scan" >&2
+              exit 1
+            fi
           fi
           echo "gitleaks: event $event, pull_request payload $payload, scanning $scope${range:+ ($range)}: $why."
           if [ -n "$range" ]; then
