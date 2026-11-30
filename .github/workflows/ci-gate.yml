@@ -577,7 +577,11 @@ jobs:
     runs-on: ${{ fromJSON(needs.route.outputs.quality-runner || needs.route.outputs.runner || inputs.runs-on) }}
     # 45, not 25: under a saturated self-hosted pool (2026-09-30 Forgejo flip day) infra's quality ran past 25
     # minutes three times with no failing test and was cancelled each time; a timeout is a guard, not a budget.
-    timeout-minutes: 45
+    # 90, not 45 (2026-11-30): with Colossus at its ceiling (all 25 go slots busy) every full infra quality job from
+    # 10:43 hit 45 minutes with every printed suite OK (infra runs 237083, 237130, 237143, 237174, 237203); the same
+    # job passed in 1550 s at 08:46 (run 236480). Its Ansible groups already run in a pool sized to the job's CPUs,
+    # so the time is CPU contention, not serial work. 90 is twice the busy-day time that was already too long.
+    timeout-minutes: 90
     steps:
       # A required job must never conclude skipped: Forgejo and GitHub both count a skipped job as
       # success, and a queued one posts no status. PF #691 (2026-10-22) merged on a Draft run's skipped
