@@ -45,7 +45,8 @@ function editPayload(run, edit) {
 
 function evaluate(data = fixture()) {
   const result = spawnSync('python3', ['-c', `
-import json, sys, urllib.parse
+import json, os, sys, urllib.parse
+os.environ["VERDICT_POLICY"] = "d" * 64
 data = json.load(sys.stdin)
 namespace = {"__name__": "fixture"}
 exec(compile(data.pop("source"), "ci-gate.yml", "exec"), namespace)
@@ -68,6 +69,24 @@ def read(path):
                 "total_count": data.get("total", len(data["history"]))}
     if url.path == root + "/actions/runs/109/jobs" and "skippedJobs" in data:
         return data["skippedJobs"][start:start+50]
+    if "/actions/" in path:
+        names = {"quality": "CI gate (typecheck + lint + test + build)", "gitleaks": "Gitleaks scan",
+                 "grype": "Grype vulnerability scan", "semgrep": "Semgrep scan", "docs-lint": "Docs convention lint"}
+        for run in data["history"]:
+            if run["id"] >= 110 or json.loads(run["event_payload"])["pull_request"]["draft"]:
+                continue
+            jobs = []
+            for index, (name, work) in enumerate(names.items(), 1):
+                job = {"id": run["id"] * 10 + index, "run_id": run["id"], "attempt": 1,
+                       "task_id": index, "name": name, "status": "success",
+                       "html_url": run["html_url"] + f"/jobs/{index}/attempt/1"}
+                jobs.append(job)
+                if url.path == root + f"/actions/jobs/{job['id']}":
+                    return {**job, "steps": [{"number": n, "name": label, "status": "success",
+                             "started": run["started"], "stopped": run["stopped"]}
+                            for n, label in enumerate(["Gate policy " + "d" * 64, work])]}
+            if url.path == root + f"/actions/runs/{run['id']}/jobs":
+                return jobs
     if url.path.endswith("/statuses"):
         return data["statuses"][start:start+50]
     if url.path == root + "/pulls/42":
@@ -132,16 +151,15 @@ test('nonempty workflow filenames, paths and id strings preserve compatibility',
   }
 });
 
-test('main moving on does not void a verdict for the same head; another base branch or head does', () => {
+test('a changed base commit, branch or head requires a fresh verdict', () => {
   // Forgejo checks out the head itself and records the base tip at event time, so an edit
   // after main advanced carries a new base sha for the same tested head.
   for (const change of [
-    d => { d.tip.commit.id = 'c'.repeat(40); },
     d => { d.live.base.sha = 'c'.repeat(40); },
     d => editPayload(d.history[1], p => { p.pull_request.base.sha = 'c'.repeat(40); }),
     d => editPayload(d.current, p => { p.pull_request.base.sha = 'c'.repeat(40); }),
   ]) {
-    const data = fixture(); change(data); assert.equal(evaluate(data).reuse, true);
+    const data = fixture(); change(data); assert.equal(evaluate(data).reuse, false);
   }
   for (const change of [
     d => { d.live.base.ref = 'release'; },
@@ -194,7 +212,7 @@ test('a newer run still queued behind this one is no barrier; started or finishe
   }
 });
 
-test('a completed quick reuse run may have zero duration at Forgejo second precision', () => {
+test('an executed run may have zero duration at Forgejo second precision', () => {
   const data = fixture();
   data.history[1].stopped = data.history[1].started;
   delete data.history[1].duration;
@@ -251,20 +269,20 @@ test('API refusal, incomplete histories and bounded pagination run full CI', () 
   ]) {
     const data = fixture(); change(data); const result = evaluate(data);
     assert.equal(result.reuse, false);
-    assert.ok(result.reads.length <= 7, 'no unbounded page reads');
+    assert.ok(result.reads.length <= 15, 'no unbounded page reads');
   }
 });
 
-test('a closed or merged PR skips the gate on any event, without prior CI evidence', () => {
+test('a closed or reopened PR cannot skip the gate without an executed verdict', () => {
   for (const change of [
     d => { d.live.state = 'closed'; },
+    d => editPayload(d.current, p => { p.action = 'reopened'; }),
     d => { d.live.state = 'closed'; editPayload(d.current, p => { p.action = 'synchronize'; }); },
     d => { d.live.state = 'closed'; d.history = [d.current]; d.statuses = []; },
   ]) {
     const data = fixture(); change(data);
     const result = evaluate(data);
-    assert.equal(result.reuse, true, JSON.stringify(result));
-    assert.equal(result.reads.at(-1), `${root}/pulls/42`);
+    assert.equal(result.reuse, false, JSON.stringify(result));
   }
 });
 
@@ -356,7 +374,7 @@ print(json.dumps(seen))
 test('all original steps retain their conditions and run when reuse is absent', () => {
   const steps = workflow.split(/^      - /m).slice(1);
   assert.equal(steps.filter(s => s.startsWith('*prior-verdict')).length, 4);
-  const guarded = steps.filter(s => !s.startsWith('*prior-verdict') && !s.startsWith('&prior-verdict') && !s.startsWith('name: Draft runs are never green') && !s.startsWith('name: Choose runner labels') && !s.startsWith('name: Classify changed files')
+  const guarded = steps.filter(s => !s.startsWith('*prior-verdict') && !s.startsWith('&prior-verdict') && !s.startsWith('name: Draft runs are never green') && !s.startsWith('name: Choose runner labels') && !s.startsWith('name: Fingerprint gate inputs') && !s.startsWith('name: Classify changed files')
     && !s.startsWith("name: Reuse the merged pull request's executed verdict at an identical tree")
     && !s.startsWith('name: Name the merged pull request run this main push reused'));
   assert.equal(guarded.length, 33, 'all normal gate steps remain present');

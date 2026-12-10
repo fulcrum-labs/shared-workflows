@@ -99,6 +99,7 @@ jobs:
       quality-runner: ${{ steps.main-verdict.outputs.quality-runner }}
       main-reused: ${{ steps.main-verdict.outputs.reuse }}
       main-provenance: ${{ steps.main-verdict.outputs.provenance }}
+      policy: ${{ steps.policy.outputs.digest }}
       inert: ${{ steps.inert.outputs.inert }}
       code-free: ${{ steps.inert.outputs.code-free }}
       docs-changed: ${{ steps.inert.outputs.docs-changed }}
@@ -131,6 +132,16 @@ jobs:
           fi
           echo "runner=$runner" >> "$GITHUB_OUTPUT"
           echo "scan-runner=$scan" >> "$GITHUB_OUTPUT"
+
+      - name: Fingerprint gate inputs
+        id: policy
+        continue-on-error: true
+        env:
+          GATE_INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          set -euo pipefail
+          digest=$(printf '%s' "$GATE_INPUTS" | jq -ceS 'select(type == "object" and length > 0)' | sha256sum)
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
 
       # A change whose every file is inert -- agent-instruction and settings files and docs that no build, test or
       # deploy reads -- needs no build, test or dependency scan. Platform-foundations' conventions sync opens such a
@@ -291,6 +302,7 @@ jobs:
           VERDICT_REPOSITORY: ${{ github.repository }}
           VERDICT_RUN_ID: ${{ github.run_id }}
           VERDICT_TOKEN: ${{ github.token }}
+          VERDICT_POLICY: ${{ steps.policy.outputs.digest }}
           VERDICT_SHA: ${{ github.sha }}
           VERDICT_REF: ${{ github.ref }}
           VERDICT_PR: ${{ github.event.pull_request.number }}
@@ -423,6 +435,10 @@ jobs:
               steps = detail["steps"]
               if not isinstance(steps, list) or not 1 <= len(steps) <= 100:
                   raise Refusal("steps")
+              policy = os.environ.get("VERDICT_POLICY", "")
+              if not re.fullmatch(r"[a-f0-9]{64}", policy) or not any(
+                      step.get("name") == "Gate policy " + policy and step.get("status") == "success" for step in steps):
+                  raise Refusal("policy inputs")
               work = [step for step in steps if isinstance(step, dict) and step.get("name") == WORK]
               if len(work) != 1 or work[0]["status"] not in {"success", "skipped"}:
                   raise Refusal("work")
@@ -464,6 +480,7 @@ jobs:
                   if (run["repository"]["full_name"] != repository or run["is_fork_pull_request"] is not False
                           or run["need_approval"] is not False or pr["head"]["sha"] != head
                           or pr["head"]["repo"]["full_name"] != repository or pr["base"]["repo"]["full_name"] != repository
+                          or not SHA.fullmatch(event.get("before", "")) or pr["base"]["sha"] != event["before"]
                           or pr["base"]["ref"] != "main" or type(pr["draft"]) is not bool):
                       raise Refusal("provenance")
                   # A Draft run executes nothing, and a run still queued behind the merge has not started.
@@ -636,7 +653,7 @@ jobs:
       # head/base pair. No new status, cache or credential is created. Unsupported
       # APIs and missing evidence execute every normal gate step below.
       - &prior-verdict
-        name: Reuse completed CI for unchanged head and base
+        name: Gate policy ${{ needs.route.outputs.policy }}
         id: prior-verdict
         continue-on-error: true
         timeout-minutes: 1
@@ -645,6 +662,7 @@ jobs:
           VERDICT_REPOSITORY: ${{ github.repository }}
           VERDICT_RUN_ID: ${{ github.run_id }}
           VERDICT_TOKEN: ${{ github.token }}
+          VERDICT_POLICY: ${{ needs.route.outputs.policy }}
           VERDICT_DOCS_LINT: ${{ inputs.docs-lint-enabled }}
           # Only quality has a main-verdict step; in every other job this is empty and the scans run on main.
           VERDICT_MAIN_REUSED: ${{ steps.main-verdict.outputs.reuse }}
@@ -716,7 +734,7 @@ jobs:
               return start.timestamp() <= 0
 
 
-          def draft_execution(read, root, run, required):
+          def executed_jobs(read, root, run, required):
               # Forgejo 17 returns an array of current jobs; IDs survive reruns,
               # while attempt and task_id change. Bind detail/steps to both.
               jobs = pages(read, f"{root}/actions/runs/{run['id']}/jobs")
@@ -769,6 +787,11 @@ jobs:
                   steps = detail["steps"]
                   if not isinstance(steps, list) or not 1 <= len(steps) <= 100:
                       raise ValueError("steps")
+                  policy = os.environ.get("VERDICT_POLICY", "")
+                  if not re.fullmatch(r"[a-f0-9]{64}", policy) or not any(
+                          step.get("name") == "Gate policy " + policy and step.get("status") == "success"
+                          for step in steps):
+                      raise ValueError("policy inputs")
                   numbers = set()
                   matches = []
                   for step in steps:
@@ -803,16 +826,6 @@ jobs:
               number, head, base, branch = proof
               if current["id"] != run_id:
                   return False
-              # A run whose PR is already merged or closed has nothing left to gate: a merge
-              # needs the required contexts green at the head first, and a reopen starts a fresh
-              # run that cancels this one's group. Without this, a metadata event queued behind
-              # the verdict (infra 6870/6872 behind 6860, 2026-10-25) started after the merge,
-              # failed the open-PR check below and ran a full 20+ minute gate on a saturated
-              # heavy lane. Only a live "closed" state counts; any read error, or an open PR,
-              # keeps the normal path and verdict.
-              if read(f"{root}/pulls/{number}")["state"] == "closed":
-                  print("::notice::The pull request is closed or merged; skipping the gate.", file=sys.stderr)
-                  return True
               if (payload(current).get("action") not in
                       {"edited", "ready_for_review", "converted_to_draft"}
                       or payload(current)["pull_request"]["draft"] is not False):
@@ -860,7 +873,7 @@ jobs:
                   # job evidence below cannot be read there; the run status is that evidence.
                   if run["status"] == "skipped":
                       continue
-                  paths, snapshot = draft_execution(read, root, run, required)
+                  paths, snapshot = executed_jobs(read, root, run, required)
                   if not paths:
                       if json.dumps(pages(read, f"{root}/actions/runs/{run['id']}/jobs"), sort_keys=True) != snapshot:
                           return False
@@ -871,11 +884,12 @@ jobs:
               if prior is None:
                   return False
               # A later real failure/cancellation must not be hidden by older green CI.
-              # Bound to the PR, head and base branch, not the base tip: Forgejo checks out
-              # the head itself, and an edit or readiness change does not change what was
-              # tested when main moves on (a PR is not re-run for that without an edit).
-              prior_number, prior_head, _prior_base, prior_branch = provenance(prior, repository)
-              if (prior_number, prior_head, prior_branch) != (number, head, branch) or not completed(prior):
+              if provenance(prior, repository) != proof or not completed(prior):
+                  return False
+
+              if execution is None:
+                  execution = executed_jobs(read, root, prior, required)
+              if not execution[0]:
                   return False
 
               statuses = pages(read, f"{root}/commits/{head}/statuses")
@@ -917,7 +931,7 @@ jobs:
               # that the PR got a new head, was closed or went back to draft while queued.
               live = read(f"{root}/pulls/{number}")
               return (live["state"] == "open" and live["draft"] is False
-                      and live["head"]["sha"] == head and live["base"]["ref"] == branch)
+                      and live["base"]["sha"] == base and live["head"]["sha"] == head and live["base"]["ref"] == branch)
 
 
           def main():

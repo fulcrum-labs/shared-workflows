@@ -78,7 +78,7 @@ function prRun(id, { draft = false, status = 'success', number = 42, started = '
 function jobsFor(run, work = 'success', quality = {}) {
   const job = { id: run * 10 + 1, run_id: run, name: 'quality', status: 'success', task_id: run * 10 + 1, attempt: 1, ...quality };
   const scan = { id: run * 10 + 2, run_id: run, name: 'gitleaks', status: 'success', task_id: run * 10 + 2, attempt: 1 };
-  const steps = [{ number: 0, name: 'Draft runs are never green', status: 'skipped' }, { number: 1, name: WORK, status: work }];
+  const steps = [{ number: 0, name: 'Gate policy ' + 'd'.repeat(64), status: 'success' }, { number: 1, name: WORK, status: work }];
   return { jobs: [job, scan], details: { [job.id]: { ...job, steps } } };
 }
 
@@ -100,7 +100,8 @@ function fixture(history = [prRun(150)], work = { 150: 'success' }) {
 
 function evaluate(data) {
   const result = spawnSync('python3', ['-I', '-c', `
-import json, sys, urllib.parse
+import json, os, sys, urllib.parse
+os.environ["VERDICT_POLICY"] = "d" * 64
 data = json.load(sys.stdin)
 namespace = {"__name__": "fixture"}
 exec(compile(data.pop("source"), "ci-gate.yml", "exec"), namespace)
@@ -143,7 +144,7 @@ const named = (runId = 150) => ({
   runId, runIndex: runId - 100,
 });
 
-test('a main push at the tree its merged pull request executed names that run', () => {
+test('a squash push with the executed tree and base reuses the passing run', () => {
   const result = evaluate(fixture());
   assert.deepEqual(result.record, named(), JSON.stringify(result));
   assert.ok(result.reads.includes(`${root}/git/trees/${MAIN}`) && result.reads.includes(`${root}/git/trees/${HEAD}`), 'both trees are read');
@@ -215,6 +216,13 @@ test('the newest Ready verdict decides: a failed, cancelled or running one, or n
   }
   assert.equal(evaluate(fixture([prRun(160)], { 160: 'skipped' })).record, null, 'only a reused verdict');
   assert.equal(evaluate(fixture([])).record, null, 'no pull request run at the head');
+});
+
+test('a squash push with the executed tree and a different base runs the full gate', () => {
+  const data = fixture();
+  const event = JSON.parse(data.current.event_payload);
+  data.current.event_payload = JSON.stringify({ ...event, before: 'e'.repeat(40) });
+  assert.equal(evaluate(data).record, null);
 });
 
 test('another tree is no reuse, and the run history is not read', () => {

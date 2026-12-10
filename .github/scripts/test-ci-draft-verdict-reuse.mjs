@@ -47,7 +47,7 @@ function fixture(docsLint = false) {
   }));
   const details = Object.fromEntries(jobs.map(job => [job.id, { ...job, steps: [
     { number: 0, name: 'Set up job', status: 'success', started, stopped: started },
-    { number: 1, name: 'Reuse completed CI for unchanged head and base', status: 'success', started, stopped: started },
+    { number: 1, name: 'Gate policy ' + 'd'.repeat(64), status: 'success', started, stopped: started },
     { number: 2, name: 'Checkout', status: 'success', started, stopped: started },
     { number: 3, name: work[job.name], status: 'success', started, stopped },
     { number: 4, name: 'Complete job', status: 'success', started: stopped, stopped },
@@ -73,7 +73,8 @@ function olderGreen(data) {
 
 function evaluate(data) {
   const result = spawnSync('python3', ['-c', `
-import json, sys, urllib.parse
+import json, os, sys, urllib.parse
+os.environ["VERDICT_POLICY"] = "d" * 64
 data = json.load(sys.stdin)
 namespace = {"__name__": "fixture"}
 exec(compile(data.pop("source"), "ci-gate.yml", "exec"), namespace)
@@ -213,24 +214,17 @@ test('work-step evidence must be unique, complete, successful and inside this ru
   }
 });
 
-test('a positively skipped Draft transition still preserves an earlier non-Draft verdict', () => {
-  const data = fixture(); olderGreen(data);
-  data.jobs.forEach(job => { job.status = 'skipped'; job.task_id = 0; });
-  assert.equal(evaluate(data).reuse, true);
-  delete data.jobs[0].task_id;
-  assert.equal(evaluate(data).reuse, false, 'unknown execution cannot be labelled skipped');
+test('a skipped draft cannot promote an older status without executed jobs', () => {
+  const data = fixture(); olderGreen(data); data.history[1].status = 'skipped';
+  assert.equal(evaluate(data).reuse, false);
 });
 
-test('a Draft run Forgejo aggregates as skipped is passed over without the per-run jobs API (Forgejo 15)', () => {
-  // Forgejo 15 routes no /actions/runs/{id}/jobs or /actions/jobs/{id}, and hands a skipped job to a runner.
-  const data = fixture(); olderGreen(data); data.history[1].status = 'skipped'; data.failPath = '/jobs';
-  const result = evaluate(data);
-  assert.equal(result.reuse, true);
-  assert.ok(!result.reads.some(path => path.includes('/jobs')), 'no job read for a skipped run');
-  const executed = fixture(); olderGreen(executed); executed.failPath = '/jobs';
-  assert.equal(evaluate(executed).reuse, false, 'a successful Draft run still needs job evidence');
-  const only = fixture(); only.history[1].status = 'skipped'; only.failPath = '/jobs';
-  assert.equal(evaluate(only).reuse, false, 'a skipped Draft run is no verdict of its own');
+test('a ready run must prove both execution and the resolved policy', () => {
+  const data = fixture();
+  editPayload(data.history[1], p => { p.pull_request.draft = false; });
+  assert.equal(evaluate(data).reuse, true);
+  data.details[data.jobs[0].id].steps[1].name = 'Gate policy ' + 'e'.repeat(64);
+  assert.equal(evaluate(data).reuse, false);
 });
 
 test('newer failed, cancelled, incomplete or unknown Draft work cannot expose older non-Draft green', () => {
