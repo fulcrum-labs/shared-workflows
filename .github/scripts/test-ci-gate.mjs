@@ -735,20 +735,20 @@ function classify(files) {
 test('the agent-instruction, settings and docs files are inert', () => {
   const inert = [
     'CLAUDE.md', 'AGENTS.md', 'GEMINI.md', 'README.md', 'PROJECT-NOTES.md', '.platform/generated-manifest.json',
-    '.claude/hooks/manifest.json', '.claude/rules/scope-control.md', '.claude/skills/x/SKILL.md', '.agents/skills/x/SKILL.md',
-    '.gemini/settings.json', '.codex/hooks.json', 'docs/agent/shared-capabilities.md',
+    '.claude/rules/scope-control.md', '.claude/skills/x/SKILL.md', '.agents/skills/x/SKILL.md',
+    'docs/agent/shared-capabilities.md',
   ];
   assert.deepEqual(classify(inert), { inert: 'true', 'code-free': 'true', 'docs-changed': 'true' });
-  assert.deepEqual(classify(['.codex/hooks.json']), { inert: 'true', 'code-free': 'true', 'docs-changed': 'false' });
+  assert.deepEqual(classify(['.codex/hooks.json']), { inert: 'false', 'code-free': 'false', 'docs-changed': 'false' });
 });
 
-test('a hook script is inert but not code-free, so semgrep still scans it', () => {
-  assert.deepEqual(classify(['.claude/hooks/shared/pr-completion.mjs', 'scripts/ci/finish-pr.mjs', 'AGENTS.md']), { inert: 'true', 'code-free': 'false', 'docs-changed': 'true' });
+test('a hook script requires every check', () => {
+  assert.deepEqual(classify(['.claude/hooks/shared/pr-completion.mjs', 'scripts/ci/finish-pr.mjs', 'AGENTS.md']), { inert: 'false', 'code-free': 'false', 'docs-changed': 'true' });
 });
 
 test('anything else runs the full gate', () => {
   for (const file of [
-    '.forgejo/workflows/ci.yml', '.github/workflows/ci.yml', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'biome.json',
+    '.claude/settings.json', '.claude/hooks/manifest.json', '.gemini/settings.json', '.forgejo/workflows/ci.yml', '.github/workflows/ci.yml', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'biome.json',
     'tsconfig.json', '.gitleaksignore', '.grype.yaml', 'src/pages/index.astro', 'src/content/post.md', 'packages/a/README.md',
     'apps/web/docs/x.md', 'scripts/ci/forge.mjs', '.claude/package.json', '.claude/pnpm-lock.yaml', 'docs/package.json',
     'docs/agent/mechanisms.md', 'docs/specs/a.mdx', 'docs/reference/a.md', 'docs/benchmarks/b.md', 'docs/production-deployment-policy.md', 'docs/agent/other/shared-capabilities.md', 'docs/build.mjs', 'docs/site/index.ts', 'docs/img/a.png', 'docs/agent/package-catalog.yaml', 'docs/log/receipt.json', 'docs/evidence/q.sql', '.platform/other.json', '.publication/cloudflare-security.mjs', '../AGENTS.md', 'docs/../src/a.ts',
@@ -792,21 +792,19 @@ test('a Forgejo-called run is classified from its payload, not its event name, a
 ns = {'__name__': 'test'}
 exec(${JSON.stringify(classifier)}, ns)
 seen = []
-def get(path):
-    seen.append(path)
-    if '/pulls/' in path:
-        return [{'filename': 'AGENTS.md'}]
-    return {'files': [{'filename': 'CLAUDE.md'}]}
-ns['get'] = get
+def fixed_diff(base, head):
+    seen.append([base, head])
+    return ['AGENTS.md']
+ns['fixed_diff'] = fixed_diff
 print(json.dumps({'files': ns['changed_files'](), 'seen': seen}))`;
   const run = env => {
-    const r = spawnSync('python3', ['-I', '-c', script], { encoding: 'utf8', env: { REPOSITORY: 'o/r', API: 'x', TOKEN: 'x', BEFORE: '', AFTER: 'a'.repeat(40), PR_NUMBER: '', IS_DRAFT: '', ...env } });
+    const r = spawnSync('python3', ['-I', '-c', script], { encoding: 'utf8', env: { REPOSITORY: 'o/r', API: 'x', TOKEN: 'x', BEFORE: '', HEAD: 'a'.repeat(40), BASE: 'b'.repeat(40), PR_NUMBER: '', IS_DRAFT: '', ...env } });
     assert.equal(r.status, 0, r.stderr);
     return JSON.parse(r.stdout);
   };
   const before = 'b'.repeat(40);
   for (const event of ['pull_request', 'workflow_call']) {
-    assert.deepEqual(run({ EVENT_NAME: event, PR_NUMBER: '7', IS_DRAFT: 'false' }), { files: ['AGENTS.md'], seen: ['/repos/o/r/pulls/7/files?limit=50&per_page=50&page=1'] }, event);
+    assert.deepEqual(run({ EVENT_NAME: event, PR_NUMBER: '7', IS_DRAFT: 'false' }), { files: ['AGENTS.md'], seen: [['b'.repeat(40), 'a'.repeat(40)]] }, event);
     assert.deepEqual(run({ EVENT_NAME: event, PR_NUMBER: '7', IS_DRAFT: 'true' }), { files: null, seen: [] }, `${event} Draft`);
   }
   for (const event of ['push', 'workflow_call']) {
@@ -818,8 +816,10 @@ print(json.dumps({'files': ns['changed_files'](), 'seen': seen}))`;
   assert.deepEqual(run({ EVENT_NAME: 'pull_request_target', PR_NUMBER: '7', IS_DRAFT: 'false' }), { files: null, seen: [] }, 'pull_request_target: full gate');
 });
 
-test('the file listing pages by both Forgejo limit and GitHub per_page', () => {
-  assert.match(workflow, /pulls\/\{number\}\/files\?limit=50&per_page=50&page=\{page\}/);
+test('classification uses git data with both rename paths and refuses HTTP redirects', () => {
+  assert.match(classifier, /"http.followRedirects=false"/);
+  assert.match(classifier, /"diff", "--no-renames", "--name-only", "-z", bases\[0\], head/);
+  assert.doesNotMatch(classifier, /pulls\/|urlopen/);
 });
 
 test('content markdown anywhere is never inert, so a content change runs the full gate', () => {
@@ -836,4 +836,50 @@ test('content markdown anywhere is never inert, so a content change runs the ful
 test('older callers can still pass the retired StarwindUI input', () => {
   assert.match(workflow, /starwind-check:\n        type: boolean\n        default: false\n/);
   assert.doesNotMatch(workflow, /inputs\.starwind-check|scripts\/ci\/starwind-check\.mjs/);
+});
+
+test('fixed diff reads both rename paths and refuses divergent or out-of-depth commits', () => {
+  const script = `
+import os, pathlib, subprocess, sys, tempfile
+ns = {"__name__": "test"}
+exec(sys.stdin.read(), ns)
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    source = root / "source.git"
+    work = root / "work"
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(work), *args], text=True).strip()
+    work.mkdir()
+    git("init", "--quiet", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    (work / "old.md").write_text("rename fixture")
+    git("add", "old.md")
+    git("commit", "--quiet", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    git("mv", "old.md", "new.md")
+    git("commit", "--quiet", "-m", "rename")
+    head = git("rev-parse", "HEAD")
+    git("checkout", "--quiet", "-b", "side", base)
+    git("commit", "--quiet", "--allow-empty", "-m", "diverge")
+    side = git("rev-parse", "HEAD")
+    git("checkout", "--quiet", "main")
+    for i in range(65):
+        git("commit", "--quiet", "--allow-empty", "-m", str(i))
+    deep = git("rev-parse", "HEAD")
+    git("clone", "--quiet", "--bare", ".", str(source))
+    ns["repository_url"] = source.as_uri
+    os.environ["TOKEN"] = "fixture"
+    assert ns["fixed_diff"](base, head) == ["new.md", "old.md"]
+    for first, last in [(side, head), (base, deep)]:
+        try:
+            ns["fixed_diff"](first, last)
+        except (ValueError, subprocess.CalledProcessError):
+            continue
+        raise AssertionError("an unproved range returned a path listing")
+`;
+  const result = spawnSync('python3', ['-I', '-c', script], {
+    input: classifier, encoding: 'utf8', env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+  });
+  assert.equal(result.status, 0, result.stderr);
 });

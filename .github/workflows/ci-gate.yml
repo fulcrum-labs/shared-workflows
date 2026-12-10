@@ -159,16 +159,21 @@ jobs:
           IS_DRAFT: ${{ github.event.pull_request.draft }}
           ENABLED: ${{ inputs.enabled }}
           SKIP_INERT: ${{ inputs.skip-inert-changes }}
-          API: ${{ github.api_url }}
+          SERVER: ${{ github.server_url }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
           REPOSITORY: ${{ github.repository }}
           TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           python3 - <<'INERT_CLASSIFIER'
-          import json
+          import base64
           import os
           import sys
-          import urllib.request
+          import re
+          import subprocess
+          import tempfile
+          import urllib.parse
 
           # scripts/ci/finish-pr.mjs is operator tooling that platform-foundations writes; no consumer workflow, script or test runs it.
           # docs/ is inert only for the one file platform-foundations writes there: tests and tools in foundry, publishing, invoice-portal,
@@ -196,7 +201,7 @@ jobs:
                   return False
               if path in EXACT:
                   return True
-              if path.startswith(PREFIXES):
+              if path.startswith(PREFIXES) and path.endswith(".md") and "/hooks/" not in path:
                   return True
               return "/" not in path and path.endswith(".md")
 
@@ -220,43 +225,46 @@ jobs:
               }
 
 
-          def get(path):
-              request = urllib.request.Request(os.environ["API"] + path, headers={"Authorization": "token " + os.environ["TOKEN"]})
-              with urllib.request.urlopen(request, timeout=20) as response:
-                  return json.load(response)
+          def repository_url():
+              repo = os.environ["REPOSITORY"]
+              server = os.environ["SERVER"]
+              parsed = urllib.parse.urlsplit(server)
+              if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                      or parsed.query or parsed.fragment or parsed.path not in ("", "/")
+                      or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*", repo)):
+                  raise ValueError("repository URL")
+              return server.rstrip("/") + "/" + repo + ".git"
 
 
-          def names(entries):
-              out = []
-              for entry in entries:
-                  out.append(entry["filename"])
-                  # A rename touches both paths; the old one counts too.
-                  if entry.get("previous_filename"):
-                      out.append(entry["previous_filename"])
-              return out
+          def fixed_diff(base, head):
+              url = repository_url()
+              auth = base64.b64encode(("x-access-token:" + os.environ["TOKEN"]).encode()).decode()
+              with tempfile.TemporaryDirectory() as directory:
+                  env = {"PATH": os.environ["PATH"], "HOME": directory, "GIT_CONFIG_NOSYSTEM": "1",
+                         "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "1",
+                         "GIT_CONFIG_KEY_0": "http.extraHeader", "GIT_CONFIG_VALUE_0": "Authorization: Basic " + auth}
+                  def git(*args):
+                      return subprocess.check_output(["git", *args], cwd=directory, env=env,
+                                                     timeout=30, stderr=subprocess.DEVNULL)
+                  git("init", "--bare", "--quiet")
+                  git("-c", "http.followRedirects=false", "fetch", "--no-tags", "--depth=64",
+                      "--filter=blob:none", url, base, head)
+                  # Optimize only a proven ancestor base. Diverged or shallow history runs every check.
+                  bases = git("merge-base", "--all", base, head).decode().splitlines()
+                  if bases != [base]:
+                      raise ValueError("merge base")
+                  paths = git("diff", "--no-renames", "--name-only", "-z", bases[0], head, "--")
+                  return paths.decode().split("\0")[:-1]
 
 
           def changed_files():
-              repo = os.environ["REPOSITORY"]
-              # The payload says which event this is: Forgejo names a local reusable call workflow_call, so an
-              # event-name test listed no files there and every Forgejo change ran the full gate.
-              event, number = os.environ["EVENT_NAME"], os.environ.get("PR_NUMBER", "")
-              if number and event in ("pull_request", "workflow_call"):
-                  if os.environ.get("IS_DRAFT") == "true":
-                      return None
-                  number = int(os.environ["PR_NUMBER"])
-                  files = []
-                  for page in range(1, 21):
-                      # Forgejo pages by limit, GitHub by per_page; both are sent so a page is 50 on either forge.
-                      batch = get(f"/repos/{repo}/pulls/{number}/files?limit=50&per_page=50&page={page}")
-                      if not isinstance(batch, list) or len(batch) > 50:
-                          raise ValueError("page")
-                      files.extend(names(batch))
-                      if len(batch) < 50:
-                          return files
-                  raise ValueError("listing too long")
-              # A push, and any other event, lists nothing: main pushes keep the full gate.
-              return None
+              if (os.environ["EVENT_NAME"] not in ("pull_request", "workflow_call")
+                      or not os.environ.get("PR_NUMBER") or os.environ.get("IS_DRAFT") == "true"):
+                  return None
+              base, head = os.environ.get("BASE", ""), os.environ.get("HEAD", "")
+              if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head)):
+                  return None
+              return fixed_diff(base, head)
 
 
           def main():
@@ -267,8 +275,6 @@ jobs:
                       if files:
                           out = classify(files)
                           print(f"{len(files)} changed file(s): inert={out['inert']} code-free={out['code-free']} docs-changed={out['docs-changed']}")
-                          if out["inert"] != "true":
-                              print("not inert: " + ", ".join(sorted(p for p in set(files) if not is_inert(p))[:20]))
                       else:
                           print("no usable change listing; the full gate runs")
                   else:
