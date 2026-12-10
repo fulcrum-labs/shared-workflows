@@ -428,29 +428,34 @@ test('gitleaks scans the commits of the event, not every branch of the checkout'
 
   // Run the step's own script with a gitleaks that records its argv.
   const dir = mkdtempSync(join(tmpdir(), 'gitleaks-scope-'))
-  writeFileSync(join(dir, 'gitleaks'), '#!/bin/sh\necho "ARGS: $*"\n')
+  writeFileSync(join(dir, 'gitleaks'), '#!/bin/sh\ncat .gitleaks.toml\necho "ARGS: $*"\n')
   chmodSync(join(dir, 'gitleaks'), 0o755)
   const script = run.split('\n').slice(1).map(line => line.replace(/^ {10}/, '')).join('\n')
   // A real repository, so that "is this SHA a commit here" is answered by git, not by the test.
   const repo = mkdtempSync(join(tmpdir(), 'gitleaks-scope-repo-'))
   const git = (...args) => spawnSync('git', args, { cwd: repo, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).stdout.trim()
   git('init', '-q', '-b', 'main')
-  git('commit', '-q', '--allow-empty', '-m', 'one')
+  writeFileSync(join(repo, '.gitleaks.toml'), 'base policy\n');
+  git('add', '.gitleaks.toml');
+  git('commit', '-q', '-m', 'one')
   const one = git('rev-parse', 'HEAD')
-  git('commit', '-q', '--allow-empty', '-m', 'two')
+  writeFileSync(join(repo, '.gitleaks.toml'), 'head policy\n');
+  git('add', '.gitleaks.toml');
+  git('commit', '-q', '-m', 'two')
   const two = git('rev-parse', 'HEAD')
   const runScan = (event, vars) => spawnSync('bash', ['-c', script], {
     cwd: repo,
     encoding: 'utf8',
-    env: { PATH: `${dir}:${process.env.PATH}`, EVENT_NAME: event, PR_BASE: '', PR_HEAD: '', PUSH_AFTER: '', MG_BASE: '', MG_HEAD: '', PUSHED_SHA: two, ...vars },
+    env: { PATH: `${dir}:${process.env.PATH}`, RUNNER_TEMP: dir, EVENT_NAME: event, PR_BASE: '', PR_HEAD: '', PUSH_AFTER: '', MG_BASE: '', MG_HEAD: '', PUSHED_SHA: two, ...vars },
   })
   const scan = (event, vars, payload, scope, logOpts = '') => {
     const result = runScan(event, vars);
     assert.equal(result.status, 0, result.stdout + result.stderr);
     const lines = result.stdout.trim().split('\n');
-    assert.equal(lines.length, 2, 'the scope diagnostic and scanner argv must both be retained');
+    assert.equal(lines.length, 3);
+    assert.equal(lines[1], vars.PR_BASE || vars.MG_BASE ? 'base policy' : 'head policy');
     assert.ok(lines[0].startsWith(`gitleaks: event ${event}, pull_request payload ${payload}, scanning ${scope}`), lines[0]);
-    assert.equal(lines[1], `ARGS: detect --source . --no-banner --redact --verbose${logOpts ? ` --log-opts=${logOpts}` : ''}`);
+    assert.equal(lines[2], `ARGS: detect --source . --no-banner --redact --verbose --ignore-gitleaks-allow --log-opts=--diff-merges=separate ${logOpts || '--full-history --all'}`);
   };
   const pr = { PR_BASE: one, PR_HEAD: two };
   scan('pull_request', pr, 'present', "the pull request's commits", `${one}..${two}`);
@@ -477,7 +482,7 @@ test('gitleaks fails closed on a scan range it cannot read: gitleaks itself exit
   g('init', '-q', '-b', 'main'); g('commit', '-q', '--allow-empty', '-m', 'one')
   const sha = g('rev-parse', 'HEAD')
   const missing = '0123456789abcdef0123456789abcdef01234567'
-  const run = vars => spawnSync('bash', ['-c', script], { cwd: repo, encoding: 'utf8', env: { PATH: `${dir}:${process.env.PATH}`, ...vars } })
+  const run = vars => spawnSync('bash', ['-c', script], { cwd: repo, encoding: 'utf8', env: { PATH: `${dir}:${process.env.PATH}`, RUNNER_TEMP: dir, ...vars } })
   const cases = [
     ['a missing head', { EVENT_NAME: 'pull_request', PR_BASE: sha, PR_HEAD: missing }],
     ['a missing base', { EVENT_NAME: 'pull_request_target', PR_BASE: missing, PR_HEAD: sha }],

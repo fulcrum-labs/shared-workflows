@@ -1688,11 +1688,17 @@ jobs:
             fi
           fi
           echo "gitleaks: event $event, pull_request payload $payload, scanning $scope${range:+ ($range)}: $why."
-          if [ -n "$range" ]; then
-            gitleaks detect --source . --no-banner --redact --verbose --log-opts="$range"
-          else
-            gitleaks detect --source . --no-banner --redact --verbose
-          fi
+          # Git still reads all objects from the scanned repository. Resolve policy and
+          # relative includes from the trusted base worktree, independently of the range.
+          set -eu
+          policy_ref="${PR_BASE:-${MG_BASE:-HEAD}}"
+          policy_dir="$(mktemp -d "$RUNNER_TEMP/gitleaks-policy.XXXXXX")"
+          repo="$(pwd -P)"
+          git worktree add --quiet --detach "$policy_dir" "$policy_ref"
+          trap 'git -C "$repo" worktree remove --force "$policy_dir"' EXIT
+          cd "$policy_dir"
+          gitleaks detect --source . --no-banner --redact --verbose --ignore-gitleaks-allow \
+            --log-opts="--diff-merges=separate ${range:---full-history --all}"
 
   semgrep:
     if: ${{ !cancelled() && inputs.enabled && needs.route.outputs.code-free != 'true' }}
