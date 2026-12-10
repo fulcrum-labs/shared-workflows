@@ -1878,6 +1878,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_AFTER: ${{ github.event.after }}
           BASE_REF: ${{ github.base_ref }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
           GRYPE_DB_MIRROR_URL: ${{ inputs.grype-db-mirror-url }}
         run: |
           set -euo pipefail
@@ -1929,6 +1930,15 @@ jobs:
           if [ "$kind" = pull_request ]; then path=diff-aware; else path=strict; fi
           echo "grype: event $event, pull_request payload $payload, $path path: $why."
 
+          # Every invocation, including database management, resolves configuration
+          # from the trusted base. The scan target is an independent absolute path.
+          candidate="$PWD"
+          policy="$work/policy"
+          git worktree add --quiet --detach "$policy" "${PR_BASE:-${GROUP_BASE:-HEAD}}" \
+            || fail "the scanner policy revision is unavailable"
+          grype_from_policy() (cd "$policy" && command grype "$@")
+          trap 'git -C "$candidate" worktree remove --force "$policy"' EXIT
+
           # One fresh vulnerability DB for this job, pulled once and read by every scan below. Never the Actions
           # cache: a restored copy went stale on the self-hosted fleet and grype aborted on its max-age check
           # (invoice-portal run 32390381477, forge-7, 2026-08-20).
@@ -1953,7 +1963,7 @@ jobs:
           if [ -n "$shared_db" ]; then
             export GRYPE_DB_CACHE_DIR="$shared_db" GRYPE_CHECK_FOR_APP_UPDATE=false GRYPE_DB_AUTO_UPDATE=false
             export GRYPE_DB_VALIDATE_AGE=true GRYPE_DB_MAX_ALLOWED_BUILT_AGE=48h
-            grype db status > "$work/db-status.txt" 2>&1 \
+            grype_from_policy db status > "$work/db-status.txt" 2>&1 \
               || { cat "$work/db-status.txt" >&2; fail "the host's shared grype database is older than 48 hours or invalid: its refresh (forgejo-grype-shared.timer on the runner host, infra github-runners README \"Shared grype database\") is failing"; }
             cat "$work/db-status.txt"
             echo "grype: vulnerability database from the host's shared copy $shared_db."
@@ -1983,15 +1993,15 @@ jobs:
                 echo "::warning::grype: the database mirror $mirror is not reachable from this runner ($(head -c 200 "$work/mirror.err" | tr '\n' ' ')); pulling the database from upstream instead"
               fi
             fi
-            grype db update
+            grype_from_policy db update
             export GRYPE_DB_AUTO_UPDATE=false
-            grype db status
+            grype_from_policy db status
           fi
 
           if [ "$path" = strict ]; then
             echo "grype: a $event event is judged on the whole tree: any finding at or above $cutoff fails the job."
             status=0
-            grype dir:. --fail-on "$cutoff" --output table || status=$?
+            grype_from_policy "dir:$candidate" --fail-on "$cutoff" --output table || status=$?
             case "$status" in
               0) exit 0 ;;
               2) fail "the table above has findings at or above $cutoff; on a $event event every one fails the job" ;;
@@ -2005,14 +2015,14 @@ jobs:
             def at_or_above: (.vulnerability.severity | rank) >= ($cutoff | rank);
             def findings: if (.matches | type) == "array" then .matches[] else error("not a grype JSON report") end;'
 
-          # scan DIR NAME TABLE: grype over DIR, reading DIR's own .grype.yaml (grype takes it from the working
-          # directory), its JSON report in $work/NAME.json. grype exits 2 when a finding is at or above the cutoff,
+          # scan DIR NAME TABLE: grype over DIR, using trusted policy for the whole comparison, writing
+          # its JSON report in $work/NAME.json. grype exits 2 when a finding is at or above the cutoff,
           # so 0 and 2 are both a finished scan; grype's own log is printed only for a scan that did not finish (on
           # a finished one it only says a finding is at or above the cutoff, which here is decided below). The
           # comparison reads the report, so a report that disagrees with grype's exit status is refused.
           scan() {
             local status=0 found
-            (cd "$1" && grype dir:. --fail-on "$cutoff" --output "$3" --output "json=$work/$2.json") 2> "$work/$2.log" || status=$?
+            (grype_from_policy "dir:$1" --fail-on "$cutoff" --output "$3" --output "json=$work/$2.json") 2> "$work/$2.log" || status=$?
             if [ "$status" != 0 ] && [ "$status" != 2 ]; then
               cat "$work/$2.log" >&2
               echo "::error::grype: the scan of the $2 did not finish (grype exit $status)" >&2
@@ -2040,7 +2050,7 @@ jobs:
           while IFS= read -r file; do
             [ -n "$file" ] || continue
             case "$file" in
-              *.md | *.mdx | *.txt | *.astro | *.ts | *.tsx | *.js | *.jsx | *.mjs | *.cjs | *.css | *.scss | *.html | *.svg \
+              *.md | *.mdx | *.astro | *.ts | *.tsx | *.js | *.jsx | *.mjs | *.cjs | *.css | *.scss | *.html | *.svg \
                 | *.png | *.jpg | *.jpeg | *.gif | *.webp | *.avif | *.ico | *.woff | *.woff2 | *.ttf | *.otf | *.sql) ;;
               *) needs_base=1; break ;;
             esac
@@ -2048,7 +2058,7 @@ jobs:
 
           if [ "$needs_base" = 0 ]; then
             echo "grype: a pull request is judged on what it introduces; only source and content files changed since the merge base $base, so the head's package set is the base's and one scan serves both."
-            scan . head table || fail "the head could not be scanned"
+            scan "$candidate" head table || fail "the head could not be scanned"
             cp "$work/head.json" "$work/base.json"
           else
             git worktree add --detach --quiet "$work/base" "$base" \
@@ -2056,7 +2066,7 @@ jobs:
             echo "grype: a pull request is judged on what it introduces; its head is compared with the merge base $base."
             # The two scans read the same database and share nothing else (each writes its own report and log), so they run
             # together: on a warm slot a scan is the whole of the job, and serial they cost twice the slower one.
-            scan . head table &
+            scan "$candidate" head table &
             head_pid=$!
             scan "$work/base" base "table=$work/base.table" &
             base_pid=$!
@@ -2070,7 +2080,8 @@ jobs:
           fi
 
           jq -rn --arg cutoff "$cutoff" --slurpfile head "$work/head.json" --slurpfile base "$work/base.json" "$defs"'
-            def key: [.vulnerability.id, .artifact.name];
+            def key: [.vulnerability.id, .artifact.name, .artifact.version, .artifact.type]
+              | if all(.[]; type == "string" and length > 0) then . else error("incomplete finding identity") end;
             def fixed_in: (.vulnerability.fix.versions // []) as $v
               | if ($v | length) > 0 then $v | join(", ") else "(" + (.vulnerability.fix.state // "unknown") + ")" end;
             [$base[0] | findings | select(at_or_above) | key] as $at_base
