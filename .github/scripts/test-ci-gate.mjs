@@ -244,6 +244,12 @@ test('semgrep uses a pinned ephemeral pip install on the self-hosted fleet', () 
     assert.ok(semgrep.includes(flag), `semgrep scan must retain ${flag}`);
   }
   const scan = semgrep.slice(semgrep.indexOf('      - name: Semgrep scan'));
+  const invocation = scan.match(/semgrep scan ([\s\S]*?)2>&1/)[1];
+  for (const flag of ['--disable-nosem', '--no-git-ignore', '--x-ignore-semgrepignore-files']) {
+    assert.ok(invocation.includes(flag), 'candidate suppressions must stay disabled: ' + flag);
+  }
+  assert.deepEqual([...invocation.matchAll(/--config=(\S+)/g)].map(match => match[1]),
+    ['p/security-audit', 'p/owasp-top-ten', 'p/typescript']);
   assert.equal(
     scan.includes('--quiet'),
     false,
