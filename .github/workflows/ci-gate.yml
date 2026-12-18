@@ -1707,7 +1707,11 @@ jobs:
     # user base in RUNNER_TEMP so self-hosted jobs cannot leak packages across runs.
     needs: [route]
     runs-on: ${{ fromJSON(needs.route.outputs.runner || inputs.runs-on) }}
-    timeout-minutes: 10
+    # A full scan (infra, 2,083 files, 197 rules, --jobs 2) takes 313-568 s when it finishes; on 18 Dec 2026 three runs hit the
+    # old 10-minute limit (602-603 s, goshared-4, goshared-7, go-3) before semgrep printed a verdict, and the same runner (go-3) had
+    # finished a scan in 500 s an hour earlier. 10 minutes was the median, not a ceiling. 20 matches grype's guard: a timeout is
+    # a guard, not a budget (infra item 3744).
+    timeout-minutes: 20
     steps:
       # A required job must never conclude skipped: Forgejo and GitHub both count a skipped job as
       # success, and a queued one posts no status. PF #691 (2026-10-22) merged on a Draft run's skipped
